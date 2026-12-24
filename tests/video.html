@@ -1,0 +1,84 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Plumby video regression</title>
+<pre id="log">Testing encoded lifts…
+</pre>
+<script type="module">
+import {Output,BufferTarget,WebMOutputFormat,CanvasSource} from 'mediabunny';
+import {SAMPLE_PRESETS,renderSampleLiftFrame,getSampleBarCenterAtTime} from '../src/utils/sampleLifts';
+import {analyzeBarTrajectory} from '../src/utils/biomechanics';
+import {drawBarPathOverlay,interpolateTrajectoryAtTime} from '../src/utils/videoExport';
+import {trackVideo,TrackingLoss} from '../src/utils/trackVideo';
+const log = document.querySelector('#log');
+const canvas = document.createElement('canvas');
+canvas.width=720;
+canvas.height=480;
+const ctx=canvas.getContext('2d');
+for (const [idx,implement] of [[1,'barbell'],[4,'log'],[5,'axle']]) {
+  const preset=SAMPLE_PRESETS[idx];
+  try {
+    const target=new BufferTarget();
+    const output=new Output({format:new WebMOutputFormat(),target});
+    const source=new CanvasSource(canvas,{codec:'vp8',bitrate:1200000});
+    output.addVideoTrack(source);
+    await output.start();
+    const n=Math.round(preset.durationSec*30);
+    const truth = t => getSampleBarCenterAtTime(preset,t,implement);
+    for(let i=0;i<n;i++){
+      renderSampleLiftFrame(ctx,preset,i/30,implement);
+      await source.add(i/30,1/30);
+    }
+    await output.finalize();
+    const anchorTime=Math.floor(n/2)/30+0.012;
+    const points=await trackVideo({blob:new Blob([target.buffer]),width:720,height:480,
+      anchorTime,anchor:truth(Math.floor(n/2)/30),diameter:preset.plateDiameterPx,
+      start:0,end:n/30,progress:()=>{}});
+    const analysis=analyzeBarTrajectory({rawPoints:points,implement,liftType:preset.liftType,
+      facing:preset.facing,loadKg:preset.loadKg,pixelsPerMeter:preset.plateDiameterPx/0.45});
+    const errors=points.map((frame,i)=>{
+      const currentTime=frame.timeSec+0.012;
+      const {currentPt:p}=interpolateTrajectoryAtTime(analysis.points,currentTime);
+      drawBarPathOverlay(ctx,{stageW:720,stageH:480,currentTime,analysis,barAnchor:preset.initialBarCenter,
+        centerLineXPx:analysis.centerLineXPx,showPath:true,showCenterLine:true,showVelocityColor:true,
+        includeExportHud:true});
+      if (!p || p.estimated) return Infinity;
+      const {x,y}=truth(i/30);
+      return Math.hypot(p.xPx-x,p.yPx-y);
+    });
+    const max=Math.max(...errors);
+    const pass=points.length===n && max<2 && points.every((p,i)=>Math.abs(p.timeSec-i/30)<0.001);
+    log.textContent+=`${pass?'PASS':'FAIL'} ${implement} ${preset.liftType} ${points.length}/${n} frames, maximum error ${max.toFixed(3)} px\n`;
+  } catch(e) {log.textContent+='FAIL '+implement+' '+e.stack+'\n'}
+}
+// An abrupt contrast reversal with no visible outer rim needs another lock.
+try {
+  const target=new BufferTarget();
+  const output=new Output({format:new WebMOutputFormat(),target});
+  const source=new CanvasSource(canvas,{codec:'vp8',bitrate:1200000});
+  output.addVideoTrack(source);
+  await output.start();
+  for (let i=0;i<60;i++) {
+    ctx.fillStyle='#777';
+    ctx.fillRect(0,0,720,480);
+    ctx.fillStyle=i<30?'#eee':'#111';
+    ctx.beginPath();
+    ctx.arc(300,380-i*4,9,0,Math.PI*2);
+    ctx.fill();
+    await source.add(i/30,1/30);
+  }
+  await output.finalize();
+  const options={blob:new Blob([target.buffer]),width:720,height:480,anchorTime:0.51,
+    anchor:{x:300,y:320},diameter:96,start:0.2,end:1.8,progress:()=>{}};
+  let lostAt;
+  try { await trackVideo(options); }
+  catch (error) {
+    if (!(error instanceof TrackingLoss)) throw error;
+    lostAt=error.time;
+  }
+  if (lostAt!==1) throw Error('Expected first failure at 1 second, got '+lostAt);
+  const points=await trackVideo({...options,additionalLocks:[{time:1.001,x:300,y:260}]});
+  const ok=points.length===48 && points.filter(p=>p.isKeyframe).length===2 &&
+    points.every((p,i)=>Math.hypot(p.xPx-300,p.yPx-(380-(i+6)*4))<1);
+  log.textContent+=(ok?'PASS':'FAIL')+' trimmed clip with additional lock, '+points.length+'/48 frames\n';
+} catch (e) { log.textContent+='FAIL recovery '+e.stack+'\n'; }
+</script>
